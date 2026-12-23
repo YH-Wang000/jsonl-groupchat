@@ -50,6 +50,7 @@ DEFAULT_SETTINGS = {
 READER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
 SEGMENT_RE = re.compile(r"^(\d{8,})\.jsonl$")
 CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+IDENTITIES_FILE = "identities.json"
 
 
 class ChatError(Exception):
@@ -226,10 +227,14 @@ def validate_plain_name(value, label: str) -> str:
     return value
 
 
-def validate_reader_id(value) -> str:
+def validate_identity_id(value, label: str) -> str:
     if not isinstance(value, str) or not READER_RE.match(value):
-        fail("validation_error", EXIT_VALIDATION, "reader id must match ^[a-z0-9][a-z0-9._-]{0,127}$")
+        fail("validation_error", EXIT_VALIDATION, label + " must match ^[a-z0-9][a-z0-9._-]{0,127}$")
     return value
+
+
+def validate_reader_id(value) -> str:
+    return validate_identity_id(value, "reader id")
 
 
 def validate_session(value, allow_room: bool) -> str:
@@ -297,6 +302,104 @@ def load_room(room: Path) -> dict:
     if settings["preview_bytes"] > settings["inline_max_bytes"]:
         fail("integrity_error", EXIT_INTEGRITY, "preview_bytes must be <= inline_max_bytes")
     return obj
+
+
+def identities_path(room: Path) -> Path:
+    return room / IDENTITIES_FILE
+
+
+def validate_identities(registry: dict, room_obj: dict) -> dict:
+    def bad(message: str) -> None:
+        fail("integrity_error", EXIT_INTEGRITY, "identities.json " + message)
+
+    if not isinstance(registry, dict) or registry.get("version") != 1:
+        bad("version must be 1")
+    if registry.get("room_id") != room_obj["room_id"]:
+        bad("room_id does not match room.json")
+    user = registry.get("user")
+    if not isinstance(user, str) or not READER_RE.match(user):
+        bad("user must be a valid participant id")
+    agents = registry.get("agents")
+    if not isinstance(agents, list):
+        bad("agents must be a list")
+    seen_agents = set()
+    seen_readers = set()
+    for agent_entry in agents:
+        if not isinstance(agent_entry, dict):
+            bad("agent entries must be objects")
+        agent = agent_entry.get("agent")
+        if not isinstance(agent, str) or not READER_RE.match(agent):
+            bad("agent id is invalid")
+        if agent == user:
+            bad("agent id must differ from user id")
+        if agent in seen_agents:
+            bad("duplicate agent id: " + agent)
+        seen_agents.add(agent)
+        readers = agent_entry.get("readers")
+        if not isinstance(readers, list) or not readers:
+            bad("agent " + agent + " must have at least one reader")
+        for reader_entry in readers:
+            if not isinstance(reader_entry, dict):
+                bad("reader entries must be objects")
+            reader = reader_entry.get("reader")
+            if not isinstance(reader, str) or not READER_RE.match(reader):
+                bad("reader id is invalid")
+            session = reader_entry.get("session")
+            try:
+                validate_session(session, False)
+            except ChatError:
+                bad("reader session is invalid")
+            if reader in seen_readers:
+                bad("duplicate reader id: " + reader)
+            seen_readers.add(reader)
+    return registry
+
+
+def load_identities(room: Path, room_obj: dict):
+    path = identities_path(room)
+    if not path.is_file():
+        return None
+    obj = load_json_file(path, "integrity_error", EXIT_INTEGRITY, "identities.json")
+    validate_identities(obj, room_obj)
+    return obj
+
+
+def require_identities(room: Path, room_obj: dict) -> dict:
+    registry = load_identities(room, room_obj)
+    if registry is None:
+        fail("validation_error", EXIT_VALIDATION, "room has no identity registry; reinitialize with the current skill or create a new room")
+    return registry
+
+
+def write_identities(room: Path, registry: dict) -> None:
+    atomic_write_json(identities_path(room), registry)
+
+
+def find_agent_entry(registry: dict, agent: str):
+    for entry in registry["agents"]:
+        if entry.get("agent") == agent:
+            return entry
+    return None
+
+
+def find_reader_entry(registry: dict, reader: str):
+    for agent_entry in registry["agents"]:
+        for reader_entry in agent_entry["readers"]:
+            if reader_entry.get("reader") == reader:
+                return agent_entry, reader_entry
+    return None
+
+
+def identity_summary(room: Path, registry: dict, agent: str, reader: str, session: str, created=None) -> dict:
+    result = {
+        "room_id": registry["room_id"],
+        "path": str(room),
+        "user": registry["user"],
+        "identity": {"agent": agent, "reader": reader, "session": session},
+    }
+    if created is not None:
+        result["created"] = created
+    return result
 
 
 def segment_path(room: Path, segment: int) -> Path:
@@ -951,6 +1054,12 @@ def command_init(args) -> dict:
     room = resolve_room(args.room)
     if room.exists() and not room.is_dir():
         fail("validation_error", EXIT_VALIDATION, "room path exists and is not a directory: " + str(room))
+    agent = validate_identity_id(args.agent, "agent id")
+    reader = validate_identity_id(args.reader if args.reader is not None else agent, "reader id")
+    session = validate_session(args.session if args.session is not None else reader, False)
+    user = validate_identity_id(args.user if args.user is not None else "user", "user id")
+    if agent == user:
+        fail("validation_error", EXIT_VALIDATION, "agent id must differ from user id")
     settings = dict(DEFAULT_SETTINGS)
     for key in DEFAULT_SETTINGS:
         value = getattr(args, key, None)
@@ -958,8 +1067,8 @@ def command_init(args) -> dict:
             settings[key] = value
     validate_settings_values(settings, "validation_error", EXIT_VALIDATION)
     with StateLock(room, args.lock_timeout):
-        if (room / "room.json").exists() or (room / "commit.json").exists():
-            fail("validation_error", EXIT_VALIDATION, "room is already initialized: " + str(room))
+        if (room / "room.json").exists() or (room / "commit.json").exists() or identities_path(room).exists():
+            fail("validation_error", EXIT_VALIDATION, "room is already initialized; use join to register an agent: " + str(room))
         if any((room / "segments").glob("*.jsonl")):
             fail("validation_error", EXIT_VALIDATION, "room segments directory already contains data: " + str(room))
         for directory in ("segments", "cursors", "state/results", "state/requests", "blobs"):
@@ -981,9 +1090,73 @@ def command_init(args) -> dict:
             "last_event_id": None,
             "updated_at": now_rfc3339(),
         }
+        registry = {
+            "version": 1,
+            "room_id": room_obj["room_id"],
+            "user": user,
+            "agents": [
+                {
+                    "agent": agent,
+                    "readers": [{"reader": reader, "session": session}],
+                }
+            ],
+        }
         atomic_write_json(room / "commit.json", commit)
+        write_identities(room, registry)
         atomic_write_json(room / "room.json", room_obj)
-    return {"room_id": room_obj["room_id"], "path": str(room)}
+    return identity_summary(room, registry, agent, reader, session)
+
+
+def command_join(args) -> dict:
+    room = resolve_room(args.room)
+    agent = validate_identity_id(args.agent, "agent id")
+    requested_reader = validate_reader_id(args.reader) if args.reader is not None else None
+    requested_session = validate_session(args.session, False) if args.session is not None else None
+    load_room(room)
+    with StateLock(room, args.lock_timeout):
+        room_obj = load_room(room)
+        registry = require_identities(room, room_obj)
+        if agent == registry["user"]:
+            fail("validation_error", EXIT_VALIDATION, "agent id must differ from user id")
+        agent_entry = find_agent_entry(registry, agent)
+        if requested_reader is None:
+            if agent_entry is None:
+                reader = agent
+            elif len(agent_entry["readers"]) == 1:
+                reader = agent_entry["readers"][0]["reader"]
+            else:
+                names = ", ".join(entry["reader"] for entry in agent_entry["readers"])
+                fail("validation_error", EXIT_VALIDATION, "agent has multiple readers; specify --reader (registered: " + names + ")")
+        else:
+            reader = requested_reader
+        existing = find_reader_entry(registry, reader)
+        if existing is not None:
+            owner, reader_entry = existing
+            if owner["agent"] != agent:
+                fail("validation_error", EXIT_VALIDATION, "reader " + reader + " is already registered to agent " + owner["agent"])
+            if requested_session is not None and requested_session != reader_entry["session"]:
+                fail("validation_error", EXIT_VALIDATION, "reader " + reader + " is already registered with session " + reader_entry["session"])
+            session = reader_entry["session"]
+            created = False
+        else:
+            session = requested_session if requested_session is not None else reader
+            if agent_entry is None:
+                agent_entry = {"agent": agent, "readers": []}
+                registry["agents"].append(agent_entry)
+            agent_entry["readers"].append({"reader": reader, "session": session})
+            validate_identities(registry, room_obj)
+            write_identities(room, registry)
+            created = True
+    return identity_summary(room, registry, agent, reader, session, created=created)
+
+
+def command_identity_list(args) -> dict:
+    room = resolve_room(args.room)
+    load_room(room)
+    with StateLock(room, args.lock_timeout):
+        room_obj = load_room(room)
+        registry = require_identities(room, room_obj)
+    return registry
 
 
 def command_post(args) -> dict:
@@ -1308,14 +1481,24 @@ class CliParser(argparse.ArgumentParser):
 
 
 def build_parser():
-    parser = CliParser(prog="chat.py", description="JSONL group chat room tool (segments, cursors, ack, result dedupe).")
+    parser = CliParser(prog="chat.py", description="JSONL group chat room tool (segments, cursors, ack, result dedupe, identities).")
     subparsers = parser.add_subparsers(dest="command", required=True)
-    init_parser = subparsers.add_parser("init", help="create a room")
+    init_parser = subparsers.add_parser("init", help="create a room and register the initial agent and user")
     init_parser.add_argument("--room", required=True, help="room directory")
     init_parser.add_argument("--name", help="optional room name")
+    init_parser.add_argument("--agent", required=True, help="initial agent id; also its participant id")
+    init_parser.add_argument("--reader", help="initial reader id; defaults to agent id")
+    init_parser.add_argument("--session", help="initial session label; defaults to reader id")
+    init_parser.add_argument("--user", default="user", help="user participant id; defaults to user")
     init_parser.add_argument("--lock-timeout", type=float, default=30.0)
     for key in DEFAULT_SETTINGS:
         init_parser.add_argument("--" + key.replace("_", "-"), dest=key, type=int, default=None, help="override room setting " + key)
+    join_parser = subparsers.add_parser("join", help="register an agent and reader in an existing room")
+    join_parser.add_argument("--room", required=True)
+    join_parser.add_argument("--agent", required=True, help="agent id; also its participant id")
+    join_parser.add_argument("--reader", help="reader id; defaults to agent id or the agent's only reader")
+    join_parser.add_argument("--session", help="session label; defaults to reader id")
+    join_parser.add_argument("--lock-timeout", type=float, default=30.0)
     post_parser = subparsers.add_parser("post", help="append an event")
     post_parser.add_argument("--room", required=True)
     post_parser.add_argument("--reader", required=True, help="producer reader id; stored as from_reader")
@@ -1362,6 +1545,10 @@ def build_parser():
     result_parser.add_argument("--reader", required=True, help="reader that would write the result")
     result_parser.add_argument("--reply-to", required=True, help="request event id")
     result_parser.add_argument("--lock-timeout", type=float, default=30.0)
+    identity_parser = subparsers.add_parser("identity", help="inspect registered room identities")
+    identity_parser.add_argument("identity_action", choices=("list",))
+    identity_parser.add_argument("--room", required=True)
+    identity_parser.add_argument("--lock-timeout", type=float, default=30.0)
     blob_parser = subparsers.add_parser("blob", help="read a referenced blob object")
     blob_parser.add_argument("--room", required=True)
     blob_parser.add_argument("blob_action", choices=("get",))
@@ -1388,6 +1575,8 @@ def main(argv=None) -> int:
         args = parser.parse_args(argv)
         if args.command == "init":
             result = command_init(args)
+        elif args.command == "join":
+            result = command_join(args)
         elif args.command == "post":
             result = command_post(args)
         elif args.command == "read":
@@ -1398,6 +1587,8 @@ def main(argv=None) -> int:
             result = command_tail(args)
         elif args.command == "result":
             result = command_result_get(args)
+        elif args.command == "identity":
+            result = command_identity_list(args)
         elif args.command == "blob":
             command_blob(args)
             return 0

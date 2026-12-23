@@ -12,6 +12,13 @@
 - `from_reader`：写出事件的 consumer session 的 reader id。
 - 初始位置：`begin` = `(earliest_segment, 0)`；`end` = `(active_segment, commit.offset)`；指定位置为 `<segment>:<offset>`。
 
+### 1.1 身份注册
+
+- `identities.json` 记录用户身份、已登记 agent 及其 reader/session。agent id 同时是事件里的 participant id；默认用户身份为 `user`。
+- `init --agent <agent>` 创建 room、用户身份和第一个 agent 身份；其他 agent 用 `join --agent <agent>` 登记；`identity list` 查看身份表。
+- agent id、user id 和 reader id 都匹配 `^[a-z0-9][a-z0-9._-]{0,127}$`。默认 `reader=<agent>`、`session=<reader>`；同一 agent 可用不同 reader 建立多个会话。
+- `init` 和 `join` 只登记身份，不创建 reader 游标；首次读取仍需按第 7 节带 `--start`。
+
 ## 2. 事件公共字段
 
 | 字段 | 类型 | 说明 |
@@ -99,6 +106,16 @@
 
 `state/requests/<sha256>.json` 采用同样的格式和提交规则，使用 `idempotency_key` 替代 `reply_to`。这个可选字段仅出现在使用 `--idempotency-key` 的 request 中。`state/results` 和 `state/requests` 中的记录都不得手工删除或修改。
 
+`identities.json`：
+
+```json
+{"version":1,"room_id":"<room-id>","user":"user","agents":[{"agent":"dsh","readers":[{"reader":"dsh","session":"dsh"}]},{"agent":"codex","readers":[{"reader":"codex","session":"codex"}]}]}
+```
+
+- `init` 写用户和第一个 agent；`join` 幂等追加 agent/reader；`identity list` 原样返回此对象。
+- `init`/`join` 不写游标；身份登记与 reader 消费初始化是两件事。
+- 身份文件是注册和发现机制，不是访问控制；消息命令仍按事件中的 reader/participant 字段匹配。
+
 ## 7. 读取与确认
 
 - 首次 `read --start` 在状态锁内创建游标；已有游标时禁止再传 `--start`。
@@ -112,9 +129,12 @@
 ## 8. CLI
 
 ```text
-chat.py init --room <dir> [--name <name>] [--inline-max-bytes N] [--preview-bytes N]
+chat.py init --room <dir> --agent <agent> [--reader <r>] [--session <s>] [--user <user>]
+            [--name <name>] [--inline-max-bytes N] [--preview-bytes N]
             [--event-max-bytes N] [--segment-max-bytes N] [--retain-recent-segments N]
-            [--read-default-limit N] [--read-default-max-bytes N]
+            [--read-default-limit N] [--read-default-max-bytes N] [--lock-timeout <seconds>]
+chat.py join --room <dir> --agent <agent> [--reader <r>] [--session <s>] [--lock-timeout <seconds>]
+chat.py identity list --room <dir> [--lock-timeout <seconds>]
 chat.py post --room <dir> --reader <r> --session <s> --from <participant> [--type message]
             [--intent context|request|result] [--to <ids>] [--target-reader <r>]
             [--reply-to <id>] [--text <text>] [--text-format markdown|plain]
@@ -136,7 +156,9 @@ chat.py blob --room <dir> get --ref <blob-ref>
 - `tail` 会获取状态锁以取得一致的多段快照；不推进游标。
 - request 可选 `--idempotency-key <key>`，允许 1–128 个 ASCII 字母、数字、点、下划线、冒号或连字符。键在 room 和发送 reader 内生效。
 - `blob get` 输出原始字节，不输出 JSON。
-- `init` 会创建 active 段、空日志状态和完整目录结构。
+- `init` 会创建 active 段、空日志状态、完整目录结构和身份表；必须提供 `--agent`，默认创建用户 `user`、agent 及其 reader/session。
+- `join` 幂等登记已有 room 的 agent/reader；默认 reader=agent、session=reader。当前 agent 只有一个 reader 时可省略 `--reader` 仅用于重连；新 consumer session 必须指定新的 `--reader`。`identity list` 不需要 reader，要求 room 有身份表。
+- `init`/`join` 不创建游标；首次读取仍使用 `read --start`。
 
 ## 9. 输出与错误
 
@@ -144,6 +166,7 @@ chat.py blob --room <dir> get --ref <blob-ref>
 - `read` 输出 `{room_id, reader, batch, events, ack_token}`。
 - `ack` 输出 `{room_id, reader, position, already_committed}`。
 - `result get` 输出 `{status:"absent"}` 或 `{status:"committed", event_id, seq, start, end}`。查询期间获取状态锁，使用结果写入方的 reader，不需要初始化游标。
+- `init` 输出 `{room_id, path, user, identity:{agent, reader, session}}`；`join` 额外输出 `created`。`identity list` 输出身份表对象。
 - `tail` 输出 `{room_id, events, has_earlier}`；每个事件含 `event`、`start`、`end`。
 - 错误在 stderr 输出 `{"error":{"code":"...","message":"..."}}`。
 

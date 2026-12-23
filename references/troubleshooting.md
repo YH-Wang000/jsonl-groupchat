@@ -1,15 +1,16 @@
 # 排查指南
 
-本文面向使用 room 的 agent 和运维人员。核心原则：**不要通过删除日志、手工改游标、改 commit.json 或重建结果预留记录来修复错误。** 先确定错误类别，再按下列步骤处理。
+本文面向使用 room 的 agent 和运维人员。核心原则：**不要通过删除日志、手工改游标、改 commit.json、改 identities.json 或重建结果预留记录来修复错误。** 先确定错误类别，再按下列步骤处理。
 
 ## 1. 先确认三件事
 
-1. 所有 agent 使用同一个 room 的同一个绝对路径。
-2. 每个 consumer session 有唯一且稳定的 reader id、participant id 和 session 标签。
+1. 所有 agent 使用同一个 room 的同一个绝对路径；默认是共享工作目录下的 `agent-room/`。
+2. 需要参与的 agent 已通过 init/join 登记；每个 consumer session 有唯一且稳定的 reader id、participant id 和 session 标签；可用 `identity list` 检查。
 3. 调用使用的是宿主提供的 Python 3.9+ 可执行文件和 `<skill-dir>/scripts/chat.py`。
 
 ```text
 <python> <skill-dir>/scripts/chat.py --help
+<python> <skill-dir>/scripts/chat.py identity list --room <room>
 <python> <skill-dir>/scripts/chat.py tail --room <room> --limit 20
 ```
 
@@ -29,13 +30,16 @@ CLI 错误示例：
 
 | 症状 | 原因 | 处理 |
 |---|---|---|
-| room is not initialized | room 路径错误或尚未 init。 | 确认绝对路径；只对空目录执行 init，或让用户确认。 |
-| room is already initialized | 已初始化，或上次 init 在发布 room.json 前中断，留下了 commit.json。 | 不要删除日志或重建。若确认是中断留下的不完整目录，由运维检查后按备份处理。 |
+| room is not initialized | room 路径错误或尚未 init。 | 确认共享工作目录和 `agent-room/` 绝对路径；room 不存在时由首个 agent 用 `init --agent <agent>` 创建。 |
+| room is already initialized; use join | 已有 room，或并发 init 中另一个 agent 成功。 | 不要重试或重建。改用 `join --agent <agent>` 登记当前 agent；若为中断留下的不完整目录，先按备份处理。 |
+| room has no identity registry | room 是旧版本或身份文件缺失/不可读。 | 不要手工补写身份。旧 room 需重建；若为意外丢失，按备份恢复。 |
+| agent id must match ... / user id must match ... | 身份 id 含大写、空格或非法字符。 | 使用小写字母、数字、点、下划线和连字符；agent id 不能等于 user id。 |
+| reader ... is already registered to agent ... | 多个 agent 争用同一个 reader id。 | 为当前 agent 选择新的 reader id，或确认是否重复使用了旧身份；不要改身份文件。 |
+| agent has multiple readers; specify --reader | 该 agent 有多个 consumer session，join 无法推断当前 session。 | 带上当前会话的 `--reader`；新会话用新的 reader id。 |
 | request needs --target-reader or at least one specific --to participant | request 没有明确执行者。 | 加 `--target-reader`，或给 `to` 具体 participant id。 |
 | request --to must not contain * | 用 request 做广播。 | 改用 `--intent context`，或指定具体目标。 |
 | result requires --reply-to | result 没有原 request id。 | 填写原 request 的 `event_id`。 |
 | --target-reader is valid only with --intent request | context/result 带了 target_reader。 | 去掉该字段；广播或结果不需要 target_reader。 |
-| reader id must match ... | reader id 含大写、空格或非法字符。 | 使用小写字母、数字、点、下划线和连字符。 |
 | segment_max_bytes must be >= event_max_bytes | init 设置冲突。 | 新 room 调整设置；已有 room 的设置不可变。 |
 | --start must be ... | 首次读取的起始位置格式错误。 | 改用 `begin`、`end` 或 `<segment>:<offset>`。 |
 | text is required | message 或 tool_result 没有文本，stdin 也是 TTY。 | 加 `--text`，或通过管道提供 UTF-8 文本。 |
@@ -67,6 +71,7 @@ CLI 错误示例：
 这说明持久状态与协议不一致。**停止写入，不要删除文件或重建日志。** 保留现场并检查：
 
 - `commit.json` 的 `room_id`、`earliest_segment`、`active_segment`、`offset`、`seq`、`last_event_id`。
+- `identities.json` 的 `version`、`room_id`、用户、agent、reader/session 是否合法且无重复。
 - error 消息中的段号、偏移和路径。
 - 保留范围内的段文件是否存在，封存段是否以换行结束，active 段是否短于 `commit.offset`。
 - 结果预留记录是否指向保留段内一个已提交且 id/字段匹配的 result。
@@ -82,7 +87,7 @@ CLI 错误示例：
 | unsupported event version | 日志来自不同版本或被手工修改。 |
 | 结果段文件缺失 | 段文件被删除但未同步更新 commit/结果记录。 |
 
-恢复时，使用同一份备份中的 `room.json`、`segments/`、`commit.json`、`cursors/`、`state/` 和 `blobs/`。
+恢复时，使用同一份备份中的 `room.json`、`identities.json`、`segments/`、`commit.json`、`cursors/`、`state/` 和 `blobs/`。
 
 ### 2.5 exit 6，lock_timeout
 
@@ -104,9 +109,9 @@ CLI 错误示例：
 
 按顺序检查：
 
-1. request 的 `target_reader` 是否等于目标 consumer session 的实际 reader id？
+1. 目标 agent 是否已经通过 join 登记，request 的 `target_reader` 是否等于目标 consumer session 的实际 reader id？
 2. 如果只用 participant 目标，目标 participant 是否有多个 session？此时多个 reader 都被指向；要一个执行者必须用 `target_reader`。
-3. 目标 reader 是否已经初始化并在读取？目标 reader 未初始化、未调用或游标已删除时，request 不会被处理。
+3. 目标 reader 是否已经用 `read --start` 初始化游标并在读取？目标 reader 未初始化、未调用或游标已删除时，request 不会被处理。
 4. request 是否早于目标 reader 的保留窗口？用 `tail` 查看当前保留范围；已被清理的历史无法恢复。
 5. 目标 reader 是否已经读取并 ack 了该 request？ack 后不会重新投递，除非重新初始化 reader 到更早位置。
 
@@ -141,7 +146,7 @@ CLI 返回成功且 `duplicate: true` 是正确行为：写入端已经识别 `(
 
 ### 3.6 新会话历史缺失
 
-`read --start begin` 从当前 `earliest_segment` 开始，而不是 room 的第一条历史事件。旧段被轮转清理后不可恢复。检查 `commit.json.earliest_segment`、段文件和 `tail` 输出。
+新会话应先 `join` 自己的身份，再用 `read --start begin` 初始化游标。`begin` 从当前 `earliest_segment` 开始，而不是 room 的第一条历史事件。旧段被轮转清理后不可恢复。检查 `commit.json.earliest_segment`、段文件和 `tail` 输出。
 
 ### 3.7 锁文件或临时文件
 
@@ -170,7 +175,7 @@ Get-Content <room>/cursors/<reader>.json
 <python> -m unittest discover -s <skill-dir>/tests -v
 ```
 
-测试覆盖基础协议、rotate/保留窗口、未提交尾行、孤儿段、结果去重、过期 ack、并发写和 blob。
+测试覆盖基础协议、init/join 身份登记、rotate/保留窗口、未提交尾行、孤儿段、结果去重、过期 ack、并发写和 blob。
 
 ## 6. 相关文档
 

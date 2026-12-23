@@ -12,6 +12,7 @@
 | 并发 | 一个状态锁串行化所有变更；普通 read 不加锁 | 简单、顺序明确、seq 连续 | 写、ack、tail、result get 有延迟；大 fsync、长 tail、锁等待会阻塞其他写者 |
 | 提交持久性 | 日志 fsync 后再发布 commit 上界 | 读者不会看到半提交；进程崩溃可恢复 | 每次 post 有额外 fsync/原子文件替换；整机断电依赖文件系统语义 |
 | 任务路由 | target_reader 或 to participant | 约定清晰，发送方可精确交付 | 不校验目标是否存在；目标未初始化或拼写错误时请求会丢 |
+| 身份注册 | `identities.json` + `init`/`join`；首个 agent 建 room/user，后续 agent 只 join | 新 agent 不需要重复解释 room/user；成员和 reader 可发现 | 不是访问控制；不强制消息使用登记身份；ID 冲突需处理；init/join 不创建游标 |
 | 结果重复 | `(from_reader, reply_to)` 唯一预留 | 保留日志中同一请求最多一条 result | 只防事件重复，不防外部副作用；不支持同一请求的多条结构化结果 |
 | 请求重复 | 可选的 `(room_id, from_reader, idempotency_key)` 唯一预留 | 带键 request 在网络/进程结果未知时可安全重试 | 发送方必须保存键；仅覆盖带键 request；旧段清理后同键可复用 |
 | 轮转 | 按段大小轮转；轮转时清理旧段 | 单个日志文件有界，旧段可回收 | 新会话看不到已清理历史；滞后 reader 会阻止清理；没有归档 |
@@ -45,11 +46,11 @@ Skill 是操作规范和 CLI。它无法拦截宿主的对话历史或工具调�
 
 request 只有在保留日志仍覆盖它时才能被目标 reader 读取。以下情况会丢任务：
 
-- 目标 reader 未初始化或长期离线，request 先于它被保留窗口清理；
+- 目标 reader 未 join、未初始化游标或长期离线，request 先于它被保留窗口清理；
 - `target_reader` 拼写错误或指向已删除的 reader；
 - 有新 reader 用 `--start end` 跳过了已有 request。
 
-降低风险：首次派发前让目标 reader 用 `--start begin` 初始化游标。新 reader 默认从保留起点消费。只有明确要跳过全部已有事件时才使用 `--start end`。
+降低风险：首次派发前让目标 agent 先 `join`，再用 `--start begin` 初始化游标。新 reader 默认从保留起点消费。只有明确要跳过全部已有事件时才使用 `--start end`。
 
 ### 2.4 日志清理不是无限历史
 
@@ -70,7 +71,7 @@ request 只有在保留日志仍覆盖它时才能被目标 reader 读取。以�
 
 ### 2.6 没有引用完整性
 
-CLI 不校验 `reply_to` 是否存在、不校验 `target_reader` 是否存在、不校验 reader 与 participant 的对应关系。拼写错误、目标未初始化、悬空 reply_to 都会写入。
+CLI 不校验 `reply_to` 是否存在、不校验 `target_reader` 是否存在或是否已登记、不校验消息中的 reader/participant 与 `identities.json` 的对应关系。拼写错误、目标未初始化、悬空 reply_to 都会写入。
 
 降低风险：由发送方和 Skill 保证 id 正确；对关键交付用 `tail` 验证；不要手工缩短或改写 id。
 
@@ -82,7 +83,7 @@ CLI 不校验 `reply_to` 是否存在、不校验 `target_reader` 是否存在�
 
 ### 2.8 没有认证和加密
 
-拥有 room 读写权限的本机进程可以读全部内容、修改日志或伪造 token。token 没有签名，不能作为授权凭据。
+拥有 room 读写权限的本机进程可以读全部内容、修改日志、编辑身份文件、伪造 token 或冒用身份。token 没有签名，不能作为授权凭据；`identities.json` 不是 ACL。
 
 降低风险：用文件系统 ACL 保护 room；不在日志中写密钥和个人敏感数据；将不同信任级别的协作拆成不同 room。
 
@@ -100,13 +101,24 @@ CLI 不校验 `reply_to` 是否存在、不校验 `target_reader` 是否存在�
 - 整机断电：Windows 跳过目录 fsync，其他平台按尽力尝试处理目录同步。断电后最后一次提交、游标或去重索引可能丢失或不一致。
 - 恢复后，`commit.json` 指向的不可见尾部不会恢复成事件；游标更新丢失可能造成重复投递，不会造成已提交事件丢失。
 
-降低风险：使用可信的本地文件系统和存储设备；将 room 元数据、segments、commit、cursors、state 和 blobs 作为同一组状态备份和恢复。
+降低风险：使用可信的本地文件系统和存储设备；将 room 元数据、identities、segments、commit、cursors、state 和 blobs 作为同一组状态备份和恢复。
 
 ### 2.11 初始化中断
 
-init 在发布 room.json 之前会先创建段、commit 和其他目录。room.json 是最后一个发布文件；如果初始化中断，可能留下缺少 room.json 的不完整目录。下一次 init 检测到已有 room.json 或 commit.json 时会拒绝继续。
+init 在发布 room.json 之前会先创建段、commit、身份文件和其他目录。room.json 是最后一个发布文件；如果初始化中断，可能留下缺少 room.json 的不完整目录。下一次 init 检测到已有 room.json、commit.json 或 `identities.json` 时会拒绝继续。
 
 降低风险：初始化中断后不要直接重建或覆盖；由运维检查并确认该目录没有需要保留的数据后按备份恢复或清理。不要把不完整目录当作可用 room。
+
+### 2.12 身份登记不是访问控制
+
+`identities.json` 和 `init`/`join` 是低成本的初始化和发现机制，不是权限系统。
+
+- 消息命令仍按事件里的 reader/participant 工作；未登记 reader 也能读写，`target_reader` 是否存在或已登记不由 CLI 校验。
+- `join` 只登记身份和 reader 映射，不创建游标；必须再由对应 consumer session 执行首次 `read --start`。
+- 任何能写 room 的本机进程都可以修改身份文件或冒用其他身份。它不能防止恶意操作。
+- 同一 room 内 agent id 和 reader id 冲突时以完整性/验证错误拒绝；需要改名时不要手工编辑身份文件，应使用新的 ID 或重建 room。
+
+降低风险：把加入流程写进每个 agent 的启动要求；用 `identity list` 定期核对成员；把信任边界放在文件系统权限而不是身份表。
 
 ## 3. 明确的边界
 
@@ -119,7 +131,7 @@ v1 不提供以下能力：
 - session 级权限隔离、认证、鉴权和加密。
 - 全文搜索、事件 id 索引、跨 room 查询。
 - blob 引用计数、垃圾回收或 orphan 清理。
-- 可查询的 reader 注册表或目标任务存储。
+- 任务调度、自动重试队列或跨 room 的任务存储。
 - Web UI、CLI 交互界面或任务调度界面。
 - 对非 result 事件的重复写入检测。
 - 对同一 request 的多条结构化 result。

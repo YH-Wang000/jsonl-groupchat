@@ -31,7 +31,7 @@ class ChatTestCase(unittest.TestCase):
         self.temp.cleanup()
 
     def init_room(self, room, settings):
-        args = ["init", "--room", str(room)]
+        args = ["init", "--room", str(room), "--agent", "test-agent"]
         for key, value in settings.items():
             args += ["--" + key.replace("_", "-"), str(value)]
         proc = self.run_raw(*args)
@@ -297,7 +297,7 @@ class TestRecoveryAndRotation(ChatTestCase):
     def test_concurrent_init_keeps_single_room_id(self):
         room = Path(self.temp.name) / "concurrent-init"
         with ThreadPoolExecutor(max_workers=5) as pool:
-            results = list(pool.map(lambda _: self.run_raw("init", "--room", str(room)), range(5)))
+            results = list(pool.map(lambda _: self.run_raw("init", "--room", str(room), "--agent", "init-agent"), range(5)))
         self.assertCountEqual([proc.returncode for proc in results], [0, 2, 2, 2, 2])
         winner = next(json.loads(proc.stdout) for proc in results if proc.returncode == 0)
         self.room = room
@@ -503,6 +503,93 @@ class TestAdditionalFlows(ChatTestCase):
         commit = json.loads((room / "commit.json").read_text(encoding="utf-8"))
         self.assertGreater(commit["earliest_segment"], result_segment)
         self.assertEqual(list((room / "state" / "results").glob("*.json")), [])
+
+
+class TestIdentityInitialization(ChatTestCase):
+    def test_init_creates_user_and_initial_identity_but_not_reader_cursor(self):
+        room = Path(self.temp.name) / "identity-init"
+        result = self.run_json("init", "--room", str(room), "--agent", "dsh")
+        self.assertEqual(result["user"], "user")
+        self.assertEqual(result["identity"], {"agent": "dsh", "reader": "dsh", "session": "dsh"})
+        members = self.run_json("identity", "list", "--room", str(room))
+        self.assertEqual(members["version"], 1)
+        self.assertEqual(members["user"], "user")
+        self.assertEqual(members["agents"], [{"agent": "dsh", "readers": [{"reader": "dsh", "session": "dsh"}]}])
+        error = self.run_json("read", "--room", str(room), "--reader", "dsh", expect=3)
+        self.assertIn("no cursor", error["error"]["message"])
+        batch = self.run_json("read", "--room", str(room), "--reader", "dsh", "--start", "begin")
+        self.assertEqual(batch["events"], [])
+
+    def test_init_accepts_explicit_reader_session_and_user(self):
+        room = Path(self.temp.name) / "identity-overrides"
+        result = self.run_json(
+            "init", "--room", str(room), "--agent", "dsh", "--reader", "r-main",
+            "--session", "s-main", "--user", "owner",
+        )
+        self.assertEqual(result["user"], "owner")
+        self.assertEqual(result["identity"], {"agent": "dsh", "reader": "r-main", "session": "s-main"})
+        members = self.run_json("identity", "list", "--room", str(room))
+        self.assertEqual(members["user"], "owner")
+        self.assertEqual(members["agents"], [{"agent": "dsh", "readers": [{"reader": "r-main", "session": "s-main"}]}])
+
+    def test_join_is_idempotent_and_supports_multiple_readers(self):
+        room = Path(self.temp.name) / "identity-join"
+        self.run_json("init", "--room", str(room), "--agent", "dsh")
+        joined = self.run_json("join", "--room", str(room), "--agent", "codex")
+        self.assertEqual(joined["user"], "user")
+        self.assertEqual(joined["identity"], {"agent": "codex", "reader": "codex", "session": "codex"})
+        self.assertTrue(joined["created"])
+        repeated = self.run_json("join", "--room", str(room), "--agent", "codex")
+        self.assertEqual(repeated["identity"], joined["identity"])
+        self.assertFalse(repeated["created"])
+        extra = self.run_json("join", "--room", str(room), "--agent", "codex", "--reader", "codex-2", "--session", "main-2")
+        self.assertTrue(extra["created"])
+        self.assertEqual(extra["identity"], {"agent": "codex", "reader": "codex-2", "session": "main-2"})
+        for args, pattern in (
+            (["--agent", "codex"], "multiple readers"),
+            (["--agent", "codex", "--reader", "codex", "--session", "other"], "already registered with session"),
+            (["--agent", "other", "--reader", "codex"], "already registered to agent codex"),
+            (["--agent", "user"], "must differ from user id"),
+            (["--agent", "Bad Agent"], "agent id must match"),
+        ):
+            error = self.run_json("join", "--room", str(room), *args, expect=2)
+            self.assertIn(pattern, error["error"]["message"])
+        members = self.run_json("identity", "list", "--room", str(room))
+        self.assertEqual(members["agents"], [
+            {"agent": "dsh", "readers": [{"reader": "dsh", "session": "dsh"}]},
+            {"agent": "codex", "readers": [
+                {"reader": "codex", "session": "codex"},
+                {"reader": "codex-2", "session": "main-2"},
+            ]},
+        ])
+
+    def test_init_requires_agent_and_join_requires_identity_registry(self):
+        room = Path(self.temp.name) / "identity-errors"
+        error = self.run_json("init", "--room", str(room), expect=2)
+        self.assertIn("--agent", error["error"]["message"])
+        error = self.run_json("init", "--room", str(room), "--agent", "user", expect=2)
+        self.assertIn("must differ from user id", error["error"]["message"])
+        self.run_json("init", "--room", str(room), "--agent", "dsh")
+        error = self.run_json("init", "--room", str(room), "--agent", "dsh", expect=2)
+        self.assertIn("use join", error["error"]["message"])
+        (room / "identities.json").unlink()
+        error = self.run_json("join", "--room", str(room), "--agent", "codex", expect=2)
+        self.assertIn("no identity registry", error["error"]["message"])
+        error = self.run_json("identity", "list", "--room", str(room), expect=2)
+        self.assertIn("no identity registry", error["error"]["message"])
+
+    def test_concurrent_joins_keep_all_registered_agents(self):
+        room = Path(self.temp.name) / "identity-concurrent"
+        self.run_json("init", "--room", str(room), "--agent", "dsh")
+        def join_agent(name):
+            return self.run_raw("join", "--room", str(room), "--agent", name)
+        names = ["agent-a", "agent-b", "agent-c", "agent-d", "agent-e"]
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            results = list(pool.map(join_agent, names))
+        for proc in results:
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        members = self.run_json("identity", "list", "--room", str(room))
+        self.assertEqual(sorted(entry["agent"] for entry in members["agents"]), sorted(["dsh", *names]))
 
 
 if __name__ == "__main__":

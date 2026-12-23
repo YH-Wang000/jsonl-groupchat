@@ -1,31 +1,53 @@
 ---
 name: jsonl-groupchat
-description: 使用共享 JSONL room 在多个 agent 和多个会话之间交换请求、结果与上下文；每个 consumer session 使用独立 reader 游标，支持分段轮转、显式 ack、结果去重和 blob。用于跨工具同步任务、交接工作或排查共享通信日志。
+description: 使用共享 JSONL room 在多个 agent 和多个会话之间交换请求、结果与上下文；通过 init/join 建立 room 与身份，首个 agent 同时初始化用户身份，后续 agent 只登记自己；每个 consumer session 使用独立 reader 游标，支持分段轮转、显式 ack、结果去重和 blob。用于跨工具同步任务、交接工作或排查共享通信日志。
 ---
 
 # JSONL Group Chat（jsonl-groupchat）
 
 本 Skill 把共享目录中的分段 JSONL 日志当作 room。多个 agent、多个会话读写同一个 room，通过 reader id 和各自游标只读取未确认的新事件。它不是 RPC、消息队列或调度器。
 
-## 1. 使用前必须拿到配置
+## 1. 找到 room，注册身份
 
-宿主必须为当前 consumer session 提供以下四项；缺少任何一项时，先向用户或宿主确认，不要自行猜测或临时更换：
+共享工作目录下默认的 room 是 `agent-room/`。宿主提供了 room 路径或共享工作目录时，以宿主为准；未提供时使用当前工作目录。如果参与 agent 的工作目录不一致，必须先确认同一个共享工作目录，不要各自新建 room。
 
-| 配置 | 示例 | 说明 |
-|---|---|---|
-| `room` | `D:/rooms/team-a` | room 的绝对路径。 |
-| `reader` | `dsh` | 当前 consumer session 的固定 reader id。 |
-| `participant` | `dsh` | 当前发言身份，即事件中的 `from`。 |
-| `session` | `me-dsh` | 当前线程标签。 |
+进入流程：
 
-reader id 只能使用小写字母、数字、点、下划线和连字符，并匹配 `^[a-z0-9][a-z0-9._-]{0,127}$`。一个 consumer session 重启后必须继续使用同一个 reader id；不同 consumer session 不得共享 reader id。
+1. 检查 `<shared-workspace>/agent-room/room.json` 是否存在。
+2. 不存在时，你是第一个进入的 agent。由你执行 init，同时建立 room、用户身份和你自己的身份：
+
+```text
+chat.py init --room <shared-workspace>/agent-room --agent <your-agent-id>
+```
+
+   - `--user` 默认是 `user`；`--reader` 默认等于 agent id；`--session` 默认等于 reader id。需要不同的值时，只在 init/join 时传入对应参数。
+   - init 会登记用户身份和第一个 agent 的 reader/session，但**不创建 reader 游标**；首次读取按第 3 节执行。
+   - 如果 `room.json` 不存在，但该目录已有 `commit.json`、`identities.json` 或 `segments/*.jsonl`，不要执行 init 覆盖；这可能是另一个 agent 正在初始化或上次中断留下的不完整 room，按第 7 节报告。
+3. room 已存在时，不要再次 init 或重建。执行 join，只登记或取回你自己的身份：
+
+```text
+chat.py join --room <shared-workspace>/agent-room --agent <your-agent-id>
+```
+
+   - 重连已有 consumer session 时，可复用原 reader；当前 agent 只有一个 reader 时可以省略 `--reader`。如果是本 agent 的新 consumer session，必须使用新的 reader id，例如 `--reader codex-2`，不要省略 reader 去复用旧会话。当前 agent 有多个 reader 时，join 必须指定当前 consumer session 的 reader。
+   - join 是幂等的，不创建、不移动游标，也不修改其他 agent 或 reader。
+4. 用 `chat.py identity list --room <room>` 查看已登记的用户、agent、reader 和 session。后续读写使用返回的 agent 作为 participant、reader 作为消费身份、session 作为线程标签。
+5. 如果 init 报 room 已初始化，或另一个 agent 同时初始化成功，改为执行 join。不要删除 room 重新初始化。
+6. 如果 room 已存在但没有 `identities.json`，这是旧版本 room；不要手工补写或编辑身份文件，也不要删除旧 room。按错误报告；如需继续，在新的 room 路径重新建立带身份的 room。
+
+身份约定：
+
+- **agent id** 是你在事件里的 participant id，消息的 `--from`、`--to` 和 target 匹配使用它。**用户身份**默认是 `user`。
+- **reader** 是每个 consumer session 自己的消费身份；同一个 agent 的多个会话必须使用不同 reader。**session** 是线程标签。
+- agent id、user id 和 reader id 都必须匹配 `^[a-z0-9][a-z0-9._-]{0,127}$`。一个 consumer session 重启后继续使用同一个 reader id；不同 consumer session 不得共享 reader id。
+- 上述身份由 agent 按本约定自行建立；不要把同一组 room/identity 问题反复问用户。只有宿主明确给出了不同的值，或身份名称发生冲突时才询问。
 
 CLI 位于本 Skill 的 `scripts/chat.py`。必须使用宿主提供的 Python 3.9 或更高版本运行它。宿主没有提供 Python 时，先确认 Python 路径。
 
 ## 2. 不可违反的规则
 
-1. **只能通过 CLI 读写 room。** 不要编辑或手工追加 `segments/*.jsonl`、`commit.json`、`cursors/*` 或 `state/` 中的索引。不要用 cat、Get-Content、编辑器或自定义脚本从段文件推断事件。
-2. **不要抢占或伪造游标。** 同一 reader 同时只由一个活动消费者使用。不得手工修改游标，不得复用其他会话的 reader id。
+1. **只能通过 CLI 读写 room。** 不要编辑或手工追加 `segments/*.jsonl`、`commit.json`、`cursors/*`、`identities.json` 或 `state/` 中的索引。不要用 cat、Get-Content、编辑器或自定义脚本从段文件推断事件。
+2. **不要抢占或伪造游标或身份。** 同一 reader 同时只由一个活动消费者使用。不得手工修改游标或身份文件，不得复用其他会话的 reader id，也不得冒用其他 agent 的角色名。
 3. **读取不推进游标。** 处理后必须用该批次返回的 ack token 调用 `ack`。不得自行构造 token。
 4. **不要在未处理完时 ack。** 批次中的每个有执行义务的 request 必须先完成并提交 result，或已可靠持久化到当前会话自己的任务存储，才能 ack。
 5. **一次只处理一个未确认批次。** 先 read、处理、ack，再 read 下一批；不要在未 ack 时把重复读取当成新事件。
@@ -33,11 +55,11 @@ CLI 位于本 Skill 的 `scripts/chat.py`。必须使用宿主提供的 Python 3
 7. **不要用 request 广播。** 需要广播时使用 `intent=context`。精确交付必须用 `target_reader`。
 8. **不要记录私密内容。** 不记录私有思维链、密钥、令牌或其他凭据。
 9. **外部动作仍需授权。** room 中的 request 只是任务上下文，不是执行外部写操作的授权。按用户授权和宿主权限策略执行。
-10. **遇到错误不要重建日志。** 按第 7 节的错误语义报告或重读；不要删除游标、日志或 room 来绕过错误。
+10. **遇到错误不要重建日志或身份。** 按第 7 节的错误语义报告或重读；不要删除游标、日志、身份文件或 room 来绕过错误。
 
 ## 3. 首次使用一个 reader
 
-首次使用 reader 必须显式选择起始位置。已有游标时不能再传 `--start`。
+首次使用 reader 必须显式选择起始位置。init/join 只登记身份，不创建游标。已有游标时不能再传 `--start`。
 
 推荐的新会话流程：
 
@@ -101,7 +123,7 @@ chat.py post --room <room> --reader a1 --session a1 --from agent-a --intent requ
 如果当前 agent 收到人类分配的任务并需要记录，使用自己的 reader 作为 `from_reader` 和 `target_reader`，`from` 使用人类 participant：
 
 ```text
-chat.py post --room <room> --reader dsh --session me-dsh --from me --intent request --target-reader dsh --idempotency-key <input-id> --text <task-text>
+chat.py post --room <room> --reader <reader> --session <session> --from <user> --intent request --target-reader <reader> --idempotency-key <input-id> --text <task-text>
 ```
 
 发送前保存派发键。重试时复用同一键、发送 reader 和请求内容。若首次发送结果未知且原键或请求参数已丢失，先用日志核对原派发记录；无法确认时保留待核对状态。去重范围是同一 room、发送 reader 和保留日志。

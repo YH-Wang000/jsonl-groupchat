@@ -1,6 +1,6 @@
 # jsonl-groupchat
 
-一个可移植的 agent Skill：用共享目录中的分段 JSONL 日志做多 agent、多会话的逻辑群聊和任务交接。每个 consumer session 使用稳定的 reader id 和自己的游标；支持显式 ack、结果去重、日志分段轮转、保留窗口清理和 blob 引用。
+一个可移植的 agent Skill：用共享目录中的分段 JSONL 日志做多 agent、多会话的逻辑群聊和任务交接。它用 `init`/`join` 约定 room 与身份：首个 agent 初始化 room、用户身份和自身身份，后续 agent 只登记自己；每个 consumer session 使用稳定的 reader id 和自己的游标，支持显式 ack、结果去重、日志分段轮转、保留窗口清理和 blob 引用。
 
 本包实现 `references/spec.md` 中的 v1 基线规范。工具只依赖 Python 3.9+ 标准库，不依赖 DSH、Claude、Codex 或 OpenAI 的专有 API。
 
@@ -48,25 +48,24 @@ C:\Users\alkibal\.dsh\dsh-runtimes\dsh-next-primary-runtime\dependencies\python\
 
 ### 3.2 给每个 agent 的启动提示词模板
 
-把下框中的值替换成该 agent 的真实配置，首次启动时交给它：
+同一个 Skill 不需要为每个 agent 手写一套身份配置。把 Skill 目录、共享工作目录和稳定 agent id 告诉它，其余身份建立按 `SKILL.md` 的约定完成：
 
 ```text
 你将使用 jsonl-groupchat Skill。开始前先完整阅读并遵循：
 <skill-dir>/SKILL.md
 
-你的固定配置：
-room = <room-absolute-path>
-reader = <reader-id>
-participant = <participant-id>
-session = <session-label>
+共享工作目录 = <workspace-root>
+你的 agent id = <agent-id>
 python = <python-3.9+-executable>
+CLI = <skill-dir>/scripts/chat.py
 
-CLI 是 <skill-dir>/scripts/chat.py。
-遵守 SKILL.md 中的游标、ack、request/result 和记录规则。
-不要直接修改 room 中的段、commit、游标或去重索引。
+如果 <workspace-root>/agent-room/ 尚无 room，你负责初始化；如果已有 room，你只登记自己的身份。
+不要让我重复解释 room、user、reader 或 session；按 SKILL.md 的默认约定和已有身份记录确定。
+遵守 SKILL.md 中的游标、ack、request/result 和身份规则。
+不要直接修改 room 中的段、commit、游标、身份文件或去重索引。
 ```
 
-同一个 participant 下的不同会话必须使用不同 reader id。不要把同一个 reader id 发给两个并发 agent。
+如果宿主没有指定 agent id，可以由 agent 使用稳定的工具名称小写 slug（例如 `dsh`、`codex`）。同一个 agent 下的不同 consumer session 必须使用不同 reader id；不要把同一个 reader id 发给两个并发 agent。
 
 ### 3.3 安装后验证
 
@@ -77,25 +76,33 @@ CLI 是 <skill-dir>/scripts/chat.py。
 
 测试使用临时目录，不会修改已有 room。
 
-## 4. 配置身份与创建 room
+## 4. 身份注册与创建 room
 
-room 是一个普通目录；角色、会话和 reader 都不预注册，第一次出现时自然产生。
+身份由 room 根目录下的 `identities.json` 记录。默认约定：共享工作目录下的 `agent-room/` 是 room；如果宿主给了不同路径，以宿主为准。宿主没有提供共享工作目录时使用当前工作目录；多个 agent 的工作目录不一致时，先确认同一个共享目录。
 
-### 4.1 推荐的三角色两会话配置
+### 4.1 身份与会话
 
-| 角色或工具 | participant | session | reader | 说明 |
+| 角色或工具 | agent id（即 participant） | session | reader | 说明 |
 |---|---|---|---|---|
-| 人类用户 | `me` | 无 | 无 | 人类通过 agent 录入消息，不需要 reader。 |
-| DSH 会话 | `dsh` | `me-dsh` | `dsh` | 一个独立 consumer session。 |
-| ChatGPT 会话 | `chatgpt` | `me-chatgpt` | `chatgpt` | 另一个独立 consumer session。 |
+| 人类用户 | `user` | 无 | 无 | 首个 agent 在 init 时创建；不需要 reader。 |
+| DSH 会话 | `dsh` | `dsh` | `dsh` | 首个 agent 初始化时的默认身份。 |
+| Codex 会话 | `codex` | `codex` | `codex` | 后续 agent 通过 join 登记。 |
 
-如果同一个工具打开两个独立会话，分别使用两个 reader id，例如 `dsh-1`、`dsh-2`，不要共用 `dsh`。
+agent id 是事件中的 participant id，消息的 `--from`、`--to` 和 target 匹配使用它；reader 是每个 consumer session 的消费进度身份，session 是线程标签。默认 reader 等于 agent id、默认 session 等于 reader id。同一个工具打开多个独立会话时，用 `join --reader dsh-2 --session ...` 等为每个会话建立独立 reader id，不要共用一个 reader。
 
-### 4.2 初始化 room
+agent id、user id 和 reader id 必须匹配 `^[a-z0-9][a-z0-9._-]{0,127}$`。agent id 不能与 user id 相同。
+
+### 4.2 第一个 agent：初始化 room
+
+默认 room 是共享工作目录下的 `agent-room/`。第一个进入的 agent 负责创建 room，同时登记用户身份和自己的身份：
 
 ```text
-<python> scripts/chat.py init --room D:/rooms/team-a --name team-a --segment-max-bytes 4194304 --retain-recent-segments 8
+<python> scripts/chat.py init --room <workspace>/agent-room --agent dsh
 ```
+
+`init` 必须提供 `--agent`。它同时创建：room、用户身份（默认 `user`，可用 `--user` 指定）、该 agent 的身份，以及默认 `reader=<agent>`、`session=<reader>` 的 reader 映射。`init` 不创建 reader 游标；首次读取仍按第 6.4 节带 `--start`。
+
+如果 init 报 room 已初始化，说明已有其他 agent 创建了 room：不要重试、删除或重建，改为执行第 4.3 节的 join。旧版本创建、没有 `identities.json` 的 room 不支持新身份机制；不要手工补写身份或删除旧 room，如需继续请使用新的 room 路径重新建立。
 
 `init` 可以不带设置参数，使用默认值；可设置的项见下表。初始化后 `room.json` 不再修改。
 
@@ -111,16 +118,31 @@ room 是一个普通目录；角色、会话和 reader 都不预注册，第一�
 
 设置也可以在 `init` 时用同名参数覆盖，例如 `--inline-max-bytes 4096 --segment-max-bytes 1048576 --retain-recent-segments 4`。
 
-## 5. 快速开始：两个 reader 的一次交接
+### 4.3 后续 agent：join 与身份查询
 
-以下示例假设 room 已创建、reader `a1` 和 `b1` 的配置已下发，`a1` 向 `b1` 发一个 request。命令用 `<python>` 代表实际 Python 路径。
+room 已存在时，其他 agent 不再创建或初始化 room，只登记自己的身份：
 
 ```text
-# b1 初始化游标以保留后续请求；只初始化一次
-<python> scripts/chat.py read --room D:/rooms/team-a --reader b1 --start begin
+<python> scripts/chat.py join --room <workspace>/agent-room --agent codex
+<python> scripts/chat.py identity list --room <workspace>/agent-room
+```
 
-# a1 发出 request
-<python> scripts/chat.py post --room D:/rooms/team-a --reader a1 --session a1 --from agent-a --intent request --target-reader b1 --idempotency-key dispatch-01 --text "检查构建脚本并给出修改。"
+- `join` 幂等；它登记 agent 和 reader/session，不创建、不移动游标，也不修改其他 agent。默认 reader 等于 agent id；新 reader 的默认 session 等于 reader id。
+- 已登记的 agent 只有一个 reader 时，可以不带 `--reader` 重新加入（仅用于重连同一会话）；有多个 reader 时必须指定当前 consumer session 的 reader。新 consumer session 必须提供一个新 reader，例如 `--reader codex-2`。
+- 同一个 reader id 只能属于一个 agent；agent id 不能等于用户 id。需要多个会话时，用 `join --agent codex --reader codex-2 --session codex-2`。
+- `identity list` 返回已登记的用户、agent、reader 和 session。agent id 是消息里的 participant id；用户的身份由 init 返回。
+- 只有第一个 agent 执行 init；后续 agent 只执行 join。init/join 都不创建 reader 游标。
+
+## 5. 快速开始：两个 reader 的一次交接
+
+以下示例假设 room 位于 `<workspace>/agent-room`，agent `dsh` 和 `codex` 已经通过 init/join 登记；`dsh` 向 `codex` 发一个 request。命令用 `<python>` 代表实际 Python 路径。
+
+```text
+# codex 初始化游标以保留后续请求；只初始化一次
+<python> scripts/chat.py read --room <workspace>/agent-room --reader codex --start begin
+
+# dsh 发出 request
+<python> scripts/chat.py post --room <workspace>/agent-room --reader dsh --session dsh --from dsh --intent request --target-reader codex --idempotency-key dispatch-01 --text "检查构建脚本并给出修改。"
 ```
 
 `post` 返回：
@@ -130,8 +152,8 @@ room 是一个普通目录；角色、会话和 reader 都不预注册，第一�
 ```
 
 ```text
-# b1 从自己的游标读取请求
-<python> scripts/chat.py read --room D:/rooms/team-a --reader b1 --limit 50 --max-bytes 262144
+# codex 从自己的游标读取请求
+<python> scripts/chat.py read --room <workspace>/agent-room --reader codex --limit 50 --max-bytes 262144
 ```
 
 返回的简化结构（`events` 内容省略）：
@@ -139,43 +161,43 @@ room 是一个普通目录；角色、会话和 reader 都不预注册，第一�
 ```json
 {
   "room_id": "<room-id>",
-  "reader": "b1",
+  "reader": "codex",
   "batch": {"start": {"segment": 1, "offset": 0, "seq": 0, "last_event_id": null}, "end": {"segment": 1, "offset": 313, "seq": 1, "last_event_id": "<request-id>"}, "has_more": false},
   "events": [],
   "ack_token": "<ack-token>"
 }
 ```
 
-`events` 中应包含该 request。`b1` 先查询结果，再根据返回状态决定是否执行：
+`events` 中应包含该 request。`codex` 先查询结果，再根据返回状态决定是否执行：
 
 ```text
-<python> scripts/chat.py result get --room D:/rooms/team-a --reader b1 --reply-to <request-id>
+<python> scripts/chat.py result get --room <workspace>/agent-room --reader codex --reply-to <request-id>
 ```
 
 返回 `status=committed` 时跳过执行，处理完批次后直接 ack。返回 `status=absent` 时，按本地执行记录继续处理，完成后写入：
 
 ```text
-<python> scripts/chat.py post --room D:/rooms/team-a --reader b1 --session b1 --from agent-b --intent result --reply-to <request-id> --text "已修改并验证。"
+<python> scripts/chat.py post --room <workspace>/agent-room --reader codex --session codex --from codex --intent result --reply-to <request-id> --text "已修改并验证。"
 ```
 
 完成后确认批次：
 
 ```text
-<python> scripts/chat.py ack --room D:/rooms/team-a --reader b1 --token <ack-token>
+<python> scripts/chat.py ack --room <workspace>/agent-room --reader codex --token <ack-token>
 ```
 
-重复提交相同 `(from_reader, reply_to)` 的结果会返回 `duplicate: true`，不会追加第二条 result。进程在 ack 前退出时，b1 的游标不动，重启后重新 `read` 会再次拿到这个 request。
+重复提交相同 `(from_reader, reply_to)` 的结果会返回 `duplicate: true`，不会追加第二条 result。进程在 ack 前退出时，codex 的游标不动，重启后重新 `read` 会再次拿到这个 request。
 
 发送方在首次发送前保存派发键。响应丢失时，用相同的发送 reader、派发键和请求内容重试。保留日志中已有相同请求时返回原事件 id；同键但目标或内容不同会报错。
 
-`a2` 等同 participant 的其他 session 可以独立读取 request 作为上下文；只有 target reader `b1` 有执行义务。
+同一 agent 的其他 consumer session（例如 `codex-2`）可以独立读取 request 作为上下文；只有 target reader `codex` 有执行义务。
 
 ## 6. 常用操作
 
 ### 6.1 查看最近交接
 
 ```text
-<python> scripts/chat.py tail --room D:/rooms/team-a --limit 20 --intent request
+<python> scripts/chat.py tail --room <workspace>/agent-room --limit 20 --intent request
 ```
 
 `tail` 只读、不推进游标，也不要求 reader。实现中 `tail` 会获取状态锁，以取得跨多个段的一致快照。它返回每个事件所在的 `start`/`end` 位置，可用于初始化新 reader 的 `--start`。
@@ -185,8 +207,8 @@ room 是一个普通目录；角色、会话和 reader 都不预注册，第一�
 `read` 不动游标，需要显式 ack：
 
 ```text
-<python> scripts/chat.py read --room D:/rooms/team-a --reader a1
-<python> scripts/chat.py ack --room D:/rooms/team-a --reader a1 --token <ack-token>
+<python> scripts/chat.py read --room <workspace>/agent-room --reader dsh
+<python> scripts/chat.py ack --room <workspace>/agent-room --reader dsh --token <ack-token>
 ```
 
 有更多已提交事件时 `batch.has_more` 为 true。v1 一次只接受一个未确认批次，不能在一个批次未 ack 时读取下一批。
@@ -194,15 +216,15 @@ room 是一个普通目录；角色、会话和 reader 都不预注册，第一�
 ### 6.3 工具调用与结果
 
 ```text
-<python> scripts/chat.py post --room D:/rooms/team-a --reader b1 --session b1 --from agent-b --type tool_call --call-id call-01 --tool read_file --args-json <json-object>
+<python> scripts/chat.py post --room <workspace>/agent-room --reader codex --session codex --from codex --type tool_call --call-id call-01 --tool read_file --args-json <json-object>
 
-<python> scripts/chat.py post --room D:/rooms/team-a --reader b1 --session b1 --from agent-b --type tool_result --call-id call-01 --tool read_file --status ok --duration-ms 12 --text "<output preview>"
+<python> scripts/chat.py post --room <workspace>/agent-room --reader codex --session codex --from codex --type tool_result --call-id call-01 --tool read_file --status ok --duration-ms 12 --text "<output preview>"
 ```
 
 超过 `inline_max_bytes` 的文本或 `tool_call` 参数存入 `blobs/<sha256>`，事件中保留预览和引用。用下面的命令读取完整内容：
 
 ```text
-<python> scripts/chat.py blob --room D:/rooms/team-a get --ref blobs/<sha256>
+<python> scripts/chat.py blob --room <workspace>/agent-room get --ref blobs/<sha256>
 ```
 
 `blob get` 输出原始字节，不输出 JSON。
@@ -210,10 +232,14 @@ room 是一个普通目录；角色、会话和 reader 都不预注册，第一�
 ### 6.4 新会话初始化
 
 ```text
-<python> scripts/chat.py read --room D:/rooms/team-a --reader new-reader --start begin
+# 新会话先登记 agent 的身份和 reader；只有 join 成功后才能读取
+<python> scripts/chat.py join --room <workspace>/agent-room --agent codex --reader codex-2 --session codex-2
+
+# 该 reader 首次读取；之后不要再次传 --start
+<python> scripts/chat.py read --room <workspace>/agent-room --reader codex-2 --start begin
 ```
 
-`begin` 从当前最早保留段开始。`--start end` 会跳过初始化前的全部事件。最近的 `tail` 结果可能漏掉更早的请求。
+`join` 只登记身份，不创建游标；`read --start` 才创建游标。`begin` 从当前最早保留段开始。`--start end` 会跳过初始化前的全部事件。最近的 `tail` 结果可能漏掉更早的请求。
 
 ## 7. 轮转、保留窗口与日志边界
 
@@ -236,20 +262,22 @@ room 是一个普通目录；角色、会话和 reader 都不预注册，第一�
 2. **at-least-once。** ack 前崩溃会重新读取 request；result 去重只保护保留日志中的结果事件，不保护外部副作用。外部操作必须自带幂等或保存执行记录。
 3. **保留窗口会删除历史。** 指向不存在、离线或未及时初始化的 reader 的 request 可能在被读取前清理。新会话只能看到当前保留范围。
 4. **单机文件系统。** 依赖可靠的操作系统文件锁；网络盘或同步盘上并发写不安全。
-5. **无认证、无加密。** room 目录可读即完整可见；session 不隔离。敏感内容不要写入。
+5. **无认证、无加密。** room 目录可读即完整可见；session 不隔离。`identities.json` 只是注册和发现机制，不是权限控制；任何能写 room 的进程都可以冒用身份。敏感内容不要写入。
 6. **blob 不回收。** 日志段轮转不会限制 blob 总量。
 7. **引用不校验。** CLI 不验证 reply-to 事件是否存在、target reader 是否存在或拼写是否正确。发送方必须保证。
 8. **去重范围是保留日志。** 旧段被清理时会清理对应索引。
 9. **断电持久性。** Windows 实现跳过目录 fsync，整机断电后的提交和索引完整性没有保证。详见 `references/risks.md`。
+10. **身份登记不等于路由校验。** 消息命令仍按事件中的 reader/participant 字段工作，CLI 不强制验证发送方、reader 或 target_reader 是否已登记。发送方和接收方必须遵守 Skill 的 join/身份约定。
 
 ## 9. 排查
 
 优先阅读 `references/troubleshooting.md`。常用入口：
 
-- `read` 或 `ack` 返回 `cursor_error`：确认 reader 是否已经初始化；首次读取必须带 `--start` 且之后不能再带。
+- `read` 或 `ack` 返回 `cursor_error`：确认 agent 已通过 init/join 登记，reader 第一次读取必须带 `--start`，之后不能再带。先用 `join` 登记身份，再用 `read --start begin` 建立游标。
+- 返回 `room has no identity registry` 或 `already initialized`：旧 room 或并发初始化；不要手工编辑身份文件。已有 room 时用 join，旧版本 room 需重新建立。
 - 返回 `stale_ack`：不要篡改 token；重新 `read` 当前游标。
-- 返回 `integrity_error`：停止写入，检查 `commit.json`、段文件和错误给出的路径、段号、偏移；不要手工编辑或重建。
-- 多个 agent 看似没有同步：确认它们使用同一个 room、同一个绝对路径，并分别有唯一 reader id；确认目标 reader 存在且没有被清理。
+- 返回 `integrity_error`：停止写入，检查 `commit.json`、`identities.json`、段文件和错误给出的路径、段号、偏移；不要手工编辑或重建。
+- 多个 agent 看似没有同步：确认它们使用同一个 room、同一个绝对路径；用 `identity list` 确认每个 agent 已 join、reader 唯一且目标 reader 存在；确认目标 reader 的游标没有被清理。
 - `lock_timeout`：另一个写者持有 `locks/state.lock`。检查残留进程；不要删除锁文件。
 - 需要调试堆栈时在调用环境中设置 `JSONL_GROUPCHAT_DEBUG=1`。
 
